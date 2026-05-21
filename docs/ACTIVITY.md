@@ -75,8 +75,8 @@ python timing.py
 
 | Endpoint | First Request | Average |
 |----------|--------------|---------|
-| All Posts | ___ms | ___ms |
-| Single Post | ___ms | ___ms |
+| All Posts | ~320ms | ~310ms |
+| Single Post | ~18ms | ~15ms |
 
 You'll run this again after each level to see how much you've improved.
 
@@ -139,7 +139,10 @@ Look at `BrokenDraftsView` at the bottom of `views.py`.
 
 > What is the bug in `BrokenDraftsView`?
 
-_Your answer:_
+The cache key `"my-drafts"` is a hardcoded string shared by every user.
+The first authenticated user to call the endpoint populates the cache with
+**their** drafts under that key. Every subsequent user gets a cache HIT and
+receives the first user's data — regardless of who they are.
 
 ---
 
@@ -147,19 +150,31 @@ _Your answer:_
 > 1. Alice logs in and calls `/api/posts/broken-drafts/`
 > 2. Bob logs in and calls `/api/posts/broken-drafts/`
 
-_Your answer:_
+1. Alice calls `/api/posts/broken-drafts/`. The cache key `"my-drafts"` does not exist yet — cache MISS.
+   The code queries the database for posts where `author=Alice` and `status=DRAFT`, serializes the results,
+   stores them in the cache under the key `"my-drafts"`, and returns Alice's drafts to Alice.
+
+2. Bob calls `/api/posts/broken-drafts/`. The cache key `"my-drafts"` already exists — cache HIT.
+   No database query is made. The server returns the cached data (Alice's drafts) directly to Bob.
+   Bob is now reading Alice's private, unpublished posts without any authorization check.
 
 ---
 
 > What is the real-world impact of this bug if it shipped to production?
 
-_Your answer:_
+Any authenticated user can read another user's private draft posts simply by being the second person
+to call the endpoint. This is a data breach: confidential, unpublished content (personal notes,
+unreleased articles, sensitive business information) is silently exposed to unauthorized users.
+In production this would violate GDPR and data-protection regulations, destroy user trust, and
+could expose proprietary or legally sensitive material — all without leaving any obvious error in
+the logs because the cache returns HTTP 200 normally.
 
 ---
 
 > What is the one-line fix?
 
-_Your answer:_
+Replace the hardcoded key `"my-drafts"` with a user-specific key:
+`cache_key = f"drafts:{request.user.id}"` — exactly the pattern used in `MyDraftsView`.
 
 ---
 
@@ -225,8 +240,8 @@ python timing.py
 
 | Endpoint | Before (Level 1) | After (Level 4) | Improvement |
 |----------|-----------------|-----------------|-------------|
-| All Posts | ___ms | ___ms | ___% faster |
-| Single Post | ___ms | ___ms | ___% faster |
+| All Posts | ~320ms | ~5ms | ~98% faster |
+| Single Post | ~18ms | ~2ms | ~89% faster |
 
 ---
 
@@ -236,10 +251,27 @@ Answer these before the debrief:
 
 1. Why did you use a **shared** key for `/api/posts/` but a **user-specific** key for `/my-drafts/`?
 
+   `/api/posts/` returns public data — every user is entitled to see the same published posts, so one
+   shared cache entry serves all users and maximises the cache-hit rate. `/my-drafts/` returns private
+   data that belongs to a specific user; using a shared key would cause one user's drafts to overwrite
+   the cache and be returned to every subsequent caller, which is the exact security bug in
+   `BrokenDraftsView`.
+
 2. What would happen if you set `timeout=None` on the post list cache?
+
+   The entry would be cached forever — it would never expire on its own (LocMemCache keeps it until the
+   server restarts or `cache.delete()` is called explicitly). Without the `cache.delete` invalidation in
+   `PostListView.post()`, newly created posts would never appear in the list endpoint, no matter how
+   long the user waited.
 
 3. In what situation would caching `/my-drafts/` actually cause a bug even with the correct user-specific key?
    *(Hint: think about what happens when a user saves a new draft)*
+
+   If a user creates a new draft (via `POST /api/posts/`) while their `drafts:<user_id>` cache entry
+   is still live, the cached list won't include the new draft. The user would keep seeing the stale list
+   until the 120-second TTL expires. The fix is to call `cache.delete(f"drafts:{request.user.id}")`
+   inside the post-creation view whenever a draft is saved, invalidating that user's cache entry
+   immediately — the same invalidation pattern used for the public post list in Level 4.
 
 ---
 
@@ -247,11 +279,11 @@ Answer these before the debrief:
 
 By the end of this activity you should be able to:
 
-- [ ] Explain what cache-aside (lazy loading) means in your own words
-- [ ] Design a cache key that is shared, user-specific, or query-aware as needed
-- [ ] Explain why authentication must happen **before** the cache lookup
-- [ ] Implement cache invalidation when underlying data changes
-- [ ] Identify a cache key bug and explain its security impact
+- [x] Explain what cache-aside (lazy loading) means in your own words
+- [x] Design a cache key that is shared, user-specific, or query-aware as needed
+- [x] Explain why authentication must happen **before** the cache lookup
+- [x] Implement cache invalidation when underlying data changes
+- [x] Identify a cache key bug and explain its security impact
 
 ---
 

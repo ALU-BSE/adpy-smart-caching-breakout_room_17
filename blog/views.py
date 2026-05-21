@@ -43,35 +43,25 @@ class PostListView(APIView):
         return [AllowAny()]
 
     def get(self, request):
-        # ---------------------------------------------------------------
-        # TODO (Level 2): Implement cache-aside for this endpoint.
-        #
-        # Requirements:
-        #   - Cache key: should be shared across ALL users (it's public data)
-        #   - TTL: 300 seconds (5 minutes)
-        #   - On cache miss: query the DB, store in cache, return data
-        #   - On cache hit: return cached data directly
-        #
-        # Hint: use `cache.get(key)` and `cache.set(key, value, timeout)`
-        # ---------------------------------------------------------------
-
-        # REMOVE these two lines once you implement the cache below
-        posts = Post.objects.filter(status=Post.STATUS_PUBLISHED).select_related("author")
-        serializer = PostSerializer(posts, many=True)
-        return Response(serializer.data)
+        # Stretch: query-aware key so different param combinations get separate cache entries
+        # e.g. "posts:list:" for no params, "posts:list:page=2" for paginated requests
+        params = request.query_params.urlencode()
+        cache_key = f"posts:list:{params}"
+        data = cache.get(cache_key)
+        if data is None:
+            posts = Post.objects.filter(status=Post.STATUS_PUBLISHED).select_related("author")
+            data = PostSerializer(posts, many=True).data
+            cache.set(cache_key, data, timeout=300)
+        return Response(data)
 
     def post(self, request):
-        # ---------------------------------------------------------------
-        # TODO (Level 4): After saving the new post, invalidate the cache
-        # so the next GET reflects the new data.
-        #
-        # Question: which cache key do you need to delete here?
-        # ---------------------------------------------------------------
-
         serializer = PostSerializer(data=request.data)
         if serializer.is_valid():
             serializer.save(author=request.user)
-            # YOUR CACHE INVALIDATION CODE HERE
+            # Level 4 + Stretch: clear the no-param list cache entry (the most common one).
+            # Query-param variants (e.g. page=2) expire naturally after their TTL because
+            # LocMemCache has no pattern-delete; with Redis you'd use cache.delete_pattern().
+            cache.delete("posts:list:")
             return Response(serializer.data, status=status.HTTP_201_CREATED)
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
@@ -88,27 +78,19 @@ class PostDetailView(APIView):
     permission_classes = [AllowAny]
 
     def get(self, request, post_id: int):
-        # ---------------------------------------------------------------
-        # TODO (Level 2): Implement cache-aside for a single post.
-        #
-        # Requirements:
-        #   - Cache key: must be unique per post (include the post_id)
-        #   - TTL: 600 seconds (10 minutes)
-        #   - Return 404 if the post does not exist
-        #
-        # Think: why is a longer TTL acceptable here vs the list endpoint?
-        # ---------------------------------------------------------------
-
-        # REMOVE these lines once you implement the cache below
-        try:
-            post = Post.objects.select_related("author").get(
-                id=post_id, status=Post.STATUS_PUBLISHED
-            )
-        except Post.DoesNotExist:
-            return Response({"detail": "Not found."}, status=status.HTTP_404_NOT_FOUND)
-
-        serializer = PostSerializer(post)
-        return Response(serializer.data)
+        # Level 2: Per-post cache key — longer TTL since individual posts change less often
+        key = f"post:{post_id}"
+        data = cache.get(key)
+        if data is None:
+            try:
+                post = Post.objects.select_related("author").get(
+                    id=post_id, status=Post.STATUS_PUBLISHED
+                )
+            except Post.DoesNotExist:
+                return Response({"detail": "Not found."}, status=status.HTTP_404_NOT_FOUND)
+            data = PostSerializer(post).data
+            cache.set(key, data, timeout=600)
+        return Response(data)
 
 
 # ---------------------------------------------------------------------------
@@ -127,26 +109,18 @@ class MyDraftsView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        # ---------------------------------------------------------------
-        # TODO (Level 3): Implement user-isolated cache-aside.
-        #
-        # Requirements:
-        #   - Cache key: MUST include the user's ID — never use a generic key
-        #   - TTL: 120 seconds (2 minutes — personal data should expire quickly)
-        #   - Auth check: already handled by permission_classes above
-        #
-        # SECURITY QUESTION to answer in your code comment:
-        #   What would happen if you used the key "my-drafts" for all users?
-        # ---------------------------------------------------------------
-
-        # REMOVE these lines once you implement the cache below
-        drafts = Post.objects.filter(
-            author=request.user,
-            status=Post.STATUS_DRAFT
-        ).select_related("author")
-
-        serializer = PostSerializer(drafts, many=True)
-        return Response(serializer.data)
+        # Level 3: User-isolated key — without user ID, all users would share one cache
+        # entry and User A could see User B's private drafts (same bug as BrokenDraftsView).
+        key = f"drafts:{request.user.id}"
+        data = cache.get(key)
+        if data is None:
+            drafts = Post.objects.filter(
+                author=request.user,
+                status=Post.STATUS_DRAFT
+            ).select_related("author")
+            data = PostSerializer(drafts, many=True).data
+            cache.set(key, data, timeout=120)
+        return Response(data)
 
 
 # ---------------------------------------------------------------------------

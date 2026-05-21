@@ -31,5 +31,8 @@ media/
 .DS_Store
 Thumbs.db
 
+# Claude Code
+.claude/
+
 # Solution (never commit this to student-facing branch)
 # solution/
